@@ -261,20 +261,20 @@ static bool fill(jcl_mqtt_t *m) {
     return true;
 }
 
-/* If a complete packet is buffered, return its total length and set type/body. */
-static size_t next_packet(jcl_mqtt_t *m, uint8_t *type, const uint8_t **body, size_t *blen) {
-    if (m->rx_len < 2) return 0;
+/* If p[0..len) starts with a complete packet, return its total length and set type/body. */
+static size_t next_packet(const uint8_t *p, size_t len, uint8_t *type, const uint8_t **body, size_t *blen) {
+    if (len < 2) return 0;
     size_t rem = 0, mul = 1, i = 1;
     for (;; i++) {
-        if (i >= m->rx_len || i > 4) return 0;
-        rem += (m->rx[i] & 0x7f) * mul;
+        if (i >= len || i > 4) return 0;
+        rem += (p[i] & 0x7f) * mul;
         mul *= 128;
-        if (!(m->rx[i] & 0x80)) break;
+        if (!(p[i] & 0x80)) break;
     }
     size_t total = i + 1 + rem;
-    if (m->rx_len < total) return 0;
-    *type = m->rx[0];
-    *body = m->rx + i + 1;
+    if (len < total) return 0;
+    *type = p[0];
+    *body = p + i + 1;
     *blen = rem;
     return total;
 }
@@ -326,7 +326,7 @@ bool jcl_mqtt_connect(jcl_mqtt_t *m, const jcl_mqtt_opts_t *o, char *err, int er
         uint8_t        type;
         const uint8_t *body;
         size_t         blen;
-        size_t         n = next_packet(m, &type, &body, &blen);
+        size_t         n = next_packet(m->rx, m->rx_len, &type, &body, &blen);
         if (n) {
             if ((type & 0xf0) == 0x20 && blen >= 2) {
                 uint8_t rc = body[1];
@@ -426,20 +426,23 @@ bool jcl_mqtt_loop(jcl_mqtt_t *m, int timeout_ms, jcl_mqtt_msg_cb cb, void *user
     if (wait_readable(m, timeout_ms)) {
         if (!fill(m)) return false;
     }
+    /* Everything buffered, then one move for the lot. */
+    size_t off = 0;
     for (;;) {
         uint8_t        type;
         const uint8_t *body;
         size_t         blen;
-        size_t         n = next_packet(m, &type, &body, &blen);
+        size_t         n = next_packet(m->rx + off, m->rx_len - off, &type, &body, &blen);
         if (!n) break;
         switch (type & 0xf0) {
         case 0x30: handle_publish(m, type, body, blen, cb, user); break;
         case 0xd0: m->ping_out = false; break; /* PINGRESP */
         default:   break;                        /* SUBACK etc. */
         }
-        consume(m, n);
-        if (!m->up) return false;
+        if (!m->up) return false;              /* dropped (a send failed): the buffer is already empty */
+        off += n;
     }
+    consume(m, off);
 
     double t = now_s();
     if (m->ping_out && t - m->last_rx > m->keepalive_s * 1.5) {
